@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>Vuelos – Dashboard Completo</title>
+  <style>
+    body { background:#111; color:#0f0; font-family:Arial,sans-serif; margin:0; padding:0; }
+    .container { max-width:900px; margin:2rem auto; padding:0 1rem; }
+    h1,h2 { text-align:center; margin-bottom:1rem; }
+    label, select, input[type="date"], input[type="month"] {
+      display:block; margin:0.5rem auto 1.5rem; font-size:1rem;
+      background:#222; color:#0f0; border:1px solid #0f0; padding:0.3rem;
+    }
+    table { width:100%; border-collapse:collapse; margin-bottom:2rem; }
+    th,td { padding:0.6rem; border:1px solid #0f0; text-align:left; }
+    th { background:#000; }
+    tbody tr {
+      opacity:0; transform:translateY(-20px);
+      transition:opacity .6s ease, transform .6s ease;
+    }
+    tbody tr.visible { opacity:1; transform:translateY(0); }
+    #map { height:400px; border:1px solid #0f0; margin-bottom:2rem; }
+    .plane-icon { font-size:24px; text-shadow:0 0 4px #0f0; }
+    .chart-container {
+      width:100%; height:500px; background:#222;
+      border:1px solid #0f0; position:relative; margin-bottom:2rem;
+    }
+    .chart-container canvas {
+      width:100% !important; height:100% !important;
+    }
+    .dashboard-link {
+      text-align:center; margin:2rem 0;
+    }
+    .dashboard-link a {
+      display:inline-block;
+      padding:.5rem 1rem;
+      background:#0a0;
+      color:#000;
+      font-weight:bold;
+      text-decoration:none;
+      border-radius:4px;
+    }
+  </style>
+
+  <!-- Leaflet CSS -->
+  <link rel="stylesheet"
+        href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+  <!-- Chart.js -->
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.3.0/dist/chart.umd.min.js"></script>
+</head>
+<body>
+  <div class="container">
+    <h1>Departure Board &amp; Routes</h1>
+
+    <label>Fecha de salida:
+      <input id="datePicker" type="date" value="{{ today }}"/>
+    </label>
+
+    <table id="flightsTable">
+      <thead>
+        <tr>
+          <th>Hora</th><th>Vuelo</th><th>Origen</th>
+          <th>Destino</th><th>Aerolínea</th><th>Estacionalidad</th>
+        </tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+
+    <div id="map"></div>
+
+    <h2>Volumen de Vuelos por Aerolínea</h2>
+    <div class="chart-container">
+      <canvas id="chart-airlines"></canvas>
+    </div>
+
+    <h2>Vuelos por Día (Mes/Año)</h2>
+    <input id="monthPicker" type="month" value="{{ today[:7] }}"/>
+    <div class="chart-container">
+      <canvas id="chart-timeseries"></canvas>
+    </div>
+
+    <h2>Distribución de Clases (filtrable por Aerolínea)</h2>
+    <select id="airlineSelector">
+      <option value="">— Todas —</option>
+    </select>
+    <div class="chart-container">
+      <canvas id="chart-classes"></canvas>
+    </div>
+
+    <h2>Distribución de Tarifas</h2>
+    <div class="chart-container">
+      <canvas id="chart-fares"></canvas>
+    </div>
+
+    <h2>Top-10 Rutas Origen → Destino</h2>
+    <div class="chart-container">
+      <canvas id="chart-toproutes"></canvas>
+    </div>
+
+    <div class="dashboard-link">
+      <a href="/dashboard">Ver Dashboard Completo (Plotly)</a>
+    </div>
+  </div>
+
+  <!-- Leaflet JS -->
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script>
+  document.addEventListener("DOMContentLoaded", () => {
+    const dateInput   = document.getElementById("datePicker");
+    const monthInput  = document.getElementById("monthPicker");
+    const airlineSel  = document.getElementById("airlineSelector");
+    const tbody       = document.querySelector("#flightsTable tbody");
+    let chartAir, chartTime, chartCls, chartFares, chartTopRoutes;
+
+    // Inicializa mapa
+    const map = L.map("map").setView([0,0],2);
+    L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      attribution:"&copy; OpenStreetMap contributors"
+    }).addTo(map);
+    const layer = L.layerGroup().addTo(map);
+    const planeIcon = L.divIcon({
+      className:'plane-icon', html:'✈️',
+      iconSize:[24,24], iconAnchor:[12,12]
+    });
+
+    // 1) Tabla de vuelos
+    function loadFlights(){
+      tbody.innerHTML = "";
+      fetch(`/api/flights?date=${encodeURIComponent(dateInput.value)}`)
+        .then(r=>r.json()).then(rows=>{
+          rows.forEach((r,i)=>{
+            const tr=document.createElement("tr");
+            tr.innerHTML=`
+              <td>${r.Hora}</td><td>${r.Vuelo}</td>
+              <td>${r.Origen}</td><td>${r.Destino}</td>
+              <td>${r["Aerolínea"]}</td><td>${r.Estacionalidad}</td>`;
+            tbody.appendChild(tr);
+            setTimeout(()=>tr.classList.add("visible"),i*100);
+          });
+        }).catch(console.error);
+    }
+
+    // 2) Rutas en mapa
+    function loadRoutes(){
+      layer.clearLayers();
+      const d = dateInput.value.replace(/-/g,'/');
+      fetch(`/api/routes?date=${encodeURIComponent(d)}`)
+        .then(r=>r.json()).then(data=>{
+          if(!data.length) return;
+          const pts=[];
+          data.forEach(f=>{
+            const src=[f.src_lat,f.src_lon], dst=[f.dst_lat,f.dst_lon];
+            L.polyline([src,dst],{color:'red',weight:3,dashArray:'5,5'}).addTo(layer);
+            L.marker(dst,{icon:planeIcon}).addTo(layer);
+            pts.push(src,dst);
+          });
+          map.fitBounds(pts,{padding:[30,30]});
+        }).catch(console.error);
+    }
+
+    // 3) Volumen por aerolínea
+    function loadStatsAirlines(){
+      fetch('/api/stats/airlines')
+        .then(r=>r.json()).then(data=>{
+          const labels=data.map(x=>x.Aerolínea),
+                values=data.map(x=>x.TotalVuelos);
+          airlineSel.innerHTML='<option value="">— Todas —</option>'
+            + labels.map(a=>`<option>${a}</option>`).join('');
+          const ctx=document.getElementById('chart-airlines').getContext('2d');
+          if(chartAir) chartAir.destroy();
+          chartAir=new Chart(ctx,{
+            type:'bar',
+            data:{labels,datasets:[{data:values,backgroundColor:'#0a6'}]},
+            options:{indexAxis:'y',responsive:true,maintainAspectRatio:false,
+                     scales:{x:{beginAtZero:true},y:{}},plugins:{legend:{display:false}}}
+          });
+        }).catch(console.error);
+    }
+
+    // 4) Serie temporal
+    function loadTimeseries(){
+      const [y,m]=monthInput.value.split('-');
+      fetch(`/api/stats/timeseries?year=${y}&month=${m}`)
+        .then(r=>r.json()).then(data=>{
+          const labels=data.map(r=>r.Día),
+                values=data.map(r=>r.TotalVuelos);
+          const ctx=document.getElementById('chart-timeseries').getContext('2d');
+          if(chartTime) chartTime.destroy();
+          chartTime=new Chart(ctx,{
+            type:'line',
+            data:{labels,datasets:[{data:values,borderColor:'#0a6',fill:false,tension:0.3}]},
+            options:{responsive:true,maintainAspectRatio:false,
+                     scales:{x:{title:{display:true,text:'Día'}},
+                             y:{beginAtZero:true,title:{display:true,text:'Vuelos'}}},
+                     plugins:{legend:{display:false}}}
+          });
+        }).catch(console.error);
+    }
+
+    // 5) Distribución de clases
+    function loadStatsClasses(){
+      const sel=airlineSel.value;
+      const url= sel
+        ? `/api/stats/classes?airline=${encodeURIComponent(sel)}`
+        : `/api/stats/classes`;
+      fetch(url).then(r=>r.json()).then(data=>{
+        const labels=data.map(x=>x.Clase),
+              values=data.map(x=>x.TotalVuelos);
+        const ctx=document.getElementById('chart-classes').getContext('2d');
+        if(chartCls) chartCls.destroy();
+        chartCls=new Chart(ctx,{
+          type:'pie',
+          data:{labels,datasets:[{data:values,
+            backgroundColor:labels.map((_,i)=>`hsl(${i*360/labels.length},70%,50%)`)}]},
+          options:{responsive:true,maintainAspectRatio:false,
+                   plugins:{legend:{position:'right'}}}
+        });
+      }).catch(console.error);
+    }
+
+    // 6) Histograma de tarifas
+    function loadStatsFares(){
+      fetch('/api/stats/fares')
+        .then(r=>r.json()).then(data=>{
+          const bins=data.bins, cnt=data.counts;
+          const labels=bins.slice(0,-1).map((b,i)=>
+            `${b.toFixed(0)}–${bins[i+1].toFixed(0)}`);
+          const ctx=document.getElementById('chart-fares').getContext('2d');
+          if(chartFares) chartFares.destroy();
+          chartFares=new Chart(ctx,{
+            type:'bar',
+            data:{labels,datasets:[{label:'# Tarifas',data:cnt,backgroundColor:'#fa0'}]},
+            options:{responsive:true,maintainAspectRatio:false,
+                     scales:{x:{title:{display:true,text:'Tarifa (BDT)'}},
+                             y:{beginAtZero:true,title:{display:true,text:'Cantidad'}}},
+                     plugins:{legend:{display:false}}}
+          });
+        }).catch(console.error);
+    }
+
+    // 7) Top-10 Rutas
+    function loadTopRoutes(){
+      fetch('/api/stats/toproutes')
+        .then(r=>r.json()).then(data=>{
+          const labels=data.map(x=>x.Ruta),
+                values=data.map(x=>x.TotalVuelos);
+          const ctx=document.getElementById('chart-toproutes').getContext('2d');
+          if(chartTopRoutes) chartTopRoutes.destroy();
+          chartTopRoutes=new Chart(ctx,{
+            type:'bar',
+            data:{labels,datasets:[{label:'Vuelos',data:values,backgroundColor:'#0a6'}]},
+            options:{indexAxis:'y',responsive:true,maintainAspectRatio:false,
+                     scales:{x:{beginAtZero:true,title:{display:true,text:'Vuelos'}},
+                             y:{title:{display:true,text:'Ruta'}}},
+                     plugins:{legend:{display:false}}}
+          });
+        }).catch(console.error);
+    }
+
+    // Eventos
+    dateInput.addEventListener("change",()=>{
+      loadFlights(); loadRoutes(); loadStatsAirlines();
+    });
+    monthInput.addEventListener("change",loadTimeseries);
+    airlineSel.addEventListener("change",loadStatsClasses);
+
+    // Carga inicial
+    loadFlights(); loadRoutes();
+    loadStatsAirlines(); loadTimeseries();
+    loadStatsClasses(); loadStatsFares();
+    loadTopRoutes();
+  });
+  </script>
+</body>
+</html>
